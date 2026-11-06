@@ -8,6 +8,7 @@ public enum AgentAction: String, Codable, Sendable {
     case fillLogin = "fill_login"
     case generateTotp = "generate_totp"
     case saveLogin = "save_login"
+    case saveFavicon = "save_favicon"
     case lock
 }
 
@@ -108,6 +109,11 @@ public final class AgentServer: @unchecked Sendable {
     private var serverFD: Int32 = -1
     private var running = false
     private var sessionToken = Data()
+    /// One Touch ID approval covers the follow-up security-code step of the same
+    /// login, so the extension does not have to prompt again mid-flow.
+    private let totpAuthLock = NSLock()
+    private var recentTotpAuth: [UUID: Date] = [:]
+    private let totpAuthGrace: TimeInterval = 90
 
     public init(store: VaultStore) { self.store = store }
 
@@ -118,6 +124,7 @@ public final class AgentServer: @unchecked Sendable {
     public func stop() {
         running = false
         sessionToken = Data()
+        clearTotpAuth()
         if serverFD >= 0 { shutdown(serverFD, SHUT_RDWR); close(serverFD); serverFD = -1 }
         unlink(AgentSocket.path)
         unlink(AgentSocket.tokenPath)
@@ -186,7 +193,7 @@ public final class AgentServer: @unchecked Sendable {
         case .generateTotp:
             let entry = try requestedEntry(request)
             guard let totp = entry.totp else { throw VaultError.invalidTotp }
-            try LocalAuth.authenticate(reason: "允许 Password Entry 读取并填入验证码")
+            try authorizeTotp(for: entry.id)
             var result = AgentResponse(ok: true); result.code = try TOTP.generate(totp); return result
         case .saveLogin:
             guard let username = request.username, let password = request.password else { throw VaultError.invalidFile }
@@ -194,13 +201,49 @@ public final class AgentServer: @unchecked Sendable {
                   let domain = URL(string: url)?.host,
                   !domain.isEmpty,
                   let origin = LoginEntry.normalizeOrigin(url) else { throw VaultError.invalidFile }
-            let faviconData = request.faviconData.flatMap { Data(base64Encoded: $0) }
-            try store.upsertLogin(name: request.name ?? domain, domain: domain, origin: origin, username: username, password: password, faviconData: faviconData, faviconMimeType: request.faviconMimeType)
+            // Invalid icon payloads are dropped instead of failing the credential
+            // save; the extension can backfill the icon later.
+            let favicon = decodeFavicon(request)
+            try store.upsertLogin(name: request.name ?? domain, domain: domain, origin: origin, username: username, password: password, faviconData: favicon?.data, faviconMimeType: favicon?.mimeType)
             onVaultChanged?()
             var result = AgentResponse(ok: true); result.saved = true; return result
+        case .saveFavicon:
+            // Used for icons resolved after the login was saved and for backfilling
+            // entries saved before the multi-candidate fetch existed.
+            guard let entryID = request.entryId else { throw VaultError.invalidFile }
+            guard let favicon = decodeFavicon(request) else {
+                var result = AgentResponse(ok: true); result.saved = false; return result
+            }
+            let saved = try store.updateFavicon(entryID: entryID, data: favicon.data, mimeType: favicon.mimeType)
+            if saved { onVaultChanged?() }
+            var result = AgentResponse(ok: true); result.saved = saved; return result
         case .lock:
-            store.lockVault(); return AgentResponse(ok: true)
+            store.lockVault(); clearTotpAuth(); return AgentResponse(ok: true)
         }
+    }
+
+    private func decodeFavicon(_ request: AgentRequest) -> (data: Data, mimeType: String)? {
+        guard let encoded = request.faviconData,
+              let data = Data(base64Encoded: encoded),
+              let mimeType = FaviconFormat.mimeType(for: data) else { return nil }
+        return (data, mimeType)
+    }
+
+    private func authorizeTotp(for entryID: UUID) throws {
+        totpAuthLock.lock()
+        let approvedAt = recentTotpAuth[entryID]
+        totpAuthLock.unlock()
+        if let approvedAt, Date().timeIntervalSince(approvedAt) < totpAuthGrace { return }
+        try LocalAuth.authenticate(reason: "允许 Password Entry 读取并填入验证码")
+        totpAuthLock.lock()
+        recentTotpAuth[entryID] = Date()
+        totpAuthLock.unlock()
+    }
+
+    private func clearTotpAuth() {
+        totpAuthLock.lock()
+        recentTotpAuth.removeAll()
+        totpAuthLock.unlock()
     }
 
     private func requestedEntry(_ request: AgentRequest) throws -> LoginEntry {

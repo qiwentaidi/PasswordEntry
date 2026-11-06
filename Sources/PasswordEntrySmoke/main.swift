@@ -24,8 +24,9 @@ precondition(matched.username == "demo" && matched.password == "local")
 precondition(matched.domains == ["example.com"])
 precondition(matched.faviconData == favicon && matched.faviconMimeType == "image/png")
 precondition((try? store.match(urlString: "https://login.example.com/sign-in")) == nil)
-precondition((try? store.match(urlString: "http://example.com/sign-in"))?.username == "demo")
-precondition((try? store.match(urlString: "https://example.com:8443/sign-in"))?.username == "demo")
+// Matching is origin-exact by default; other schemes and ports do not match.
+precondition((try? store.match(urlString: "http://example.com/sign-in")) == nil)
+precondition((try? store.match(urlString: "https://example.com:8443/sign-in")) == nil)
 let record = try JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any]
 precondition(record?["version"] as? Int == 2)
 let shareMaterial = try ShareCrypto.prepare(entry: matched, includeTotp: false)

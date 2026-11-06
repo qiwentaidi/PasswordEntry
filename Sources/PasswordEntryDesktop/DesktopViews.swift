@@ -176,13 +176,19 @@ private enum EntryEditorMode: Identifiable {
 
 struct VaultView: View {
     @ObservedObject var model: DesktopModel
+    @Environment(\.openURL) private var openURL
     @Environment(\.openWindow) private var openWindow
     @State private var search = ""
     @State private var editorMode: EntryEditorMode?
+    @State private var shareEntry: LoginEntry?
+    @State private var showPasswordGenerator = false
 
     var filtered: [LoginEntry] { model.entries.filter { search.isEmpty || "\($0.name) \($0.username) \($0.siteAddresses.joined(separator: " "))".localizedCaseInsensitiveContains(search) } }
 
     var body: some View {
+        let selectedEntry = model.entries.first { $0.id == model.selectedID }
+        let browserURL = selectedEntry.flatMap(websiteURL(for:))
+
         NavigationSplitView {
             List(filtered, selection: $model.selectedID) { entry in
                 HStack(spacing: 10) {
@@ -191,13 +197,18 @@ struct VaultView: View {
                         Text(entry.name).font(.headline)
                         Text(entry.siteAddresses.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary)
                     }
-                }.tag(entry.id)
-            }.searchable(text: $search, prompt: "搜索保险库").toolbar {
-                ToolbarItemGroup {
-                    Button("新增") { editorMode = .new }
-                    Button("设置", systemImage: "gearshape") { openWindow(id: "settings") }
-                    Button("锁定") { model.lock() }
                 }
+                .tag(entry.id)
+                .contextMenu {
+                    Button("编辑", systemImage: "pencil") { editorMode = .edit(entry) }
+                    Button("分享", systemImage: "square.and.arrow.up") { shareEntry = entry }
+                    Divider()
+                    Button("删除", systemImage: "trash", role: .destructive) { model.delete(entry) }
+                }
+            }
+            .searchable(text: $search, prompt: "搜索保险库")
+            .contextMenu {
+                Button("新增", systemImage: "plus") { editorMode = .new }
             }
         } detail: {
             VStack(spacing: 0) {
@@ -205,7 +216,7 @@ struct VaultView: View {
                     Text(model.errorMessage).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 6)
                 }
                 Group {
-                    if let id = model.selectedID, let entry = model.entries.first(where: { $0.id == id }) {
+                    if let entry = selectedEntry {
                         EntryDetail(entry: entry, model: model) {
                             editorMode = .edit(entry)
                         }
@@ -213,8 +224,44 @@ struct VaultView: View {
                     else { VStack(spacing: 10) { Image(systemName: "key.fill").font(.largeTitle); Text("选择一个登录项").font(.title3); Text("从左侧选择账号，或新增一个登录项").foregroundStyle(.secondary); Button("新增登录项") { editorMode = .new }.buttonStyle(.borderedProminent) } }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }.sheet(item: $editorMode) { mode in EntryEditor(entry: mode.entry, model: model) }
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button("密码生成器", systemImage: "wand.and.stars") { showPasswordGenerator = true }
+                    .labelStyle(.iconOnly)
+                    .help("生成密码")
+                Button("新增", systemImage: "plus") { editorMode = .new }
+                    .labelStyle(.iconOnly)
+                    .help("新增登录项")
+                Button("在浏览器中打开", systemImage: "arrow.up.right.square") {
+                    if let browserURL { openURL(browserURL) }
+                }
+                .labelStyle(.iconOnly)
+                .help("在默认浏览器中打开")
+                .disabled(browserURL == nil)
+                Button("设置", systemImage: "gearshape") { openWindow(id: "settings") }
+                    .labelStyle(.iconOnly)
+                    .help("设置")
+                Button("锁定", systemImage: "lock") { model.lock() }
+                    .labelStyle(.iconOnly)
+                    .help("锁定保险库")
+            }
+        }
+        .sheet(item: $editorMode) { mode in EntryEditor(entry: mode.entry, model: model) }
+        .sheet(item: $shareEntry) { entry in ShareSheet(entry: entry, model: model) }
+        .sheet(isPresented: $showPasswordGenerator) { PasswordGeneratorSheet() }
         .frame(minWidth: 780, minHeight: 500)
+    }
+
+    private func websiteURL(for entry: LoginEntry) -> URL? {
+        guard let address = entry.siteAddresses.first else { return nil }
+        let candidate = entry.origins.isEmpty ? "https://\(address)" : address
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme, ["http", "https"].contains(scheme),
+              let host = components.host, !host.isEmpty, !host.contains(where: \.isWhitespace),
+              components.user == nil, components.password == nil else { return nil }
+        if let port = components.port, !(0...65535).contains(port) { return nil }
+        return components.url
     }
 }
 
@@ -513,6 +560,146 @@ struct EntryEditor: View {
         } ?? normalizedOrigin.map { [$0] }
         model.save(LoginEntry(id: original?.id ?? UUID(), name: name, domains: [domain], origins: origins, username: username, password: password, totp: config, faviconData: original?.faviconData, faviconMimeType: original?.faviconMimeType, createdAt: original?.createdAt ?? .now, updatedAt: .now))
         dismiss()
+    }
+}
+
+private enum PasswordGeneratorMode: String, CaseIterable, Identifiable {
+    case random = "随机"
+    case pin = "PIN"
+
+    var id: String { rawValue }
+}
+
+struct PasswordGeneratorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: PasswordGeneratorMode = .random
+    @State private var randomLength = 20.0
+    @State private var pinLength = 6.0
+    @State private var includeNumbers = true
+    @State private var includeSymbols = true
+    @State private var generated = ""
+    @State private var copyState = ""
+
+    private static let letters = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    private static let numbers = Array("0123456789")
+    private static let symbols = Array("!@#$%^&*()-_=+[]{}:,.?/")
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Label("密码生成器", systemImage: "wand.and.stars")
+                    .font(.title2.bold())
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            Picker("密码类型", selection: $mode) {
+                ForEach(PasswordGeneratorMode.allCases) { value in
+                    Text(value.rawValue).tag(value)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("生成的密码")
+                    .font(.headline)
+                HStack(spacing: 8) {
+                    TextField("生成的密码", text: $generated)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                    Button { regenerate() } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .help("刷新密码")
+                }
+            }
+
+            configuration
+
+            HStack {
+                if copyState == "success" {
+                    Label("已复制", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else if copyState == "failure" {
+                    Label("复制失败", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                }
+                Spacer()
+                Button("复制密码") { copyGeneratedPassword() }
+                    .buttonStyle(.bordered)
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(24)
+        .frame(width: 470)
+        .onAppear { regenerate() }
+        .onChange(of: mode) { _ in regenerate() }
+        .onChange(of: randomLength) { _ in regenerate() }
+        .onChange(of: pinLength) { _ in regenerate() }
+        .onChange(of: includeNumbers) { _ in regenerate() }
+        .onChange(of: includeSymbols) { _ in regenerate() }
+    }
+
+    @ViewBuilder
+    private var configuration: some View {
+        switch mode {
+        case .random:
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("字符数")
+                    Spacer()
+                    Text("\(Int(randomLength))")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $randomLength, in: 8...64, step: 1)
+                HStack(spacing: 20) {
+                    Toggle("数字", isOn: $includeNumbers)
+                    Toggle("符号", isOn: $includeSymbols)
+                }
+            }
+        case .pin:
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("PIN 位数")
+                    Spacer()
+                    Text("\(Int(pinLength))")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $pinLength, in: 4...32, step: 1)
+            }
+        }
+    }
+
+    private func regenerate() {
+        var rng = SystemRandomNumberGenerator()
+        switch mode {
+        case .random:
+            var groups = [Self.letters]
+            if includeNumbers { groups.append(Self.numbers) }
+            if includeSymbols { groups.append(Self.symbols) }
+            let pool = groups.flatMap { $0 }
+            var characters = groups.compactMap { $0.randomElement(using: &rng) }
+            let targetLength = Int(randomLength)
+            while characters.count < targetLength {
+                characters.append(pool.randomElement(using: &rng)!)
+            }
+            characters.shuffle(using: &rng)
+            generated = String(characters)
+        case .pin:
+            generated = String((0..<Int(pinLength)).compactMap { _ in Self.numbers.randomElement(using: &rng) })
+        }
+        copyState = ""
+    }
+
+    private func copyGeneratedPassword() {
+        copyState = copySensitiveValue(generated) ? "success" : "failure"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copyState == "success" || copyState == "failure" { copyState = "" }
+        }
     }
 }
 

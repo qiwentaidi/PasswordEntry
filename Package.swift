@@ -13,6 +13,7 @@ let package = Package(
         .target(name: "PasswordEntryCore"),
         .executableTarget(name: "PasswordEntryDesktop", dependencies: ["PasswordEntryCore"]),
         .executableTarget(name: "PasswordEntryNativeHost", dependencies: ["PasswordEntryCore"]),
-        .executableTarget(name: "PasswordEntrySmoke", dependencies: ["PasswordEntryCore"])
+        .executableTarget(name: "PasswordEntrySmoke", dependencies: ["PasswordEntryCore"]),
+        .testTarget(name: "PasswordEntryCoreTests", dependencies: ["PasswordEntryCore"])
     ]
 )

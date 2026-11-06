@@ -4,6 +4,7 @@ let tab;
 let pageContext = {hasLogin: false, hasOtp: false};
 let rendering = false;
 let syncTimer;
+const faviconBackfillRequests = new Set();
 
 function showMessage(message, good = false) {
   $("message").textContent = message || "";
@@ -136,6 +137,12 @@ async function render({ silent = false } = {}) {
       response = { entries: [] };
     }
     const entries = response.entries || [];
+    // The popup is often opened on a dashboard or settings page where the content
+    // script does not show a fill prompt, so let it trigger the icon backfill too.
+    if (entries.some((entry) => !entry.faviconData) && !faviconBackfillRequests.has(pageURL)) {
+      faviconBackfillRequests.add(pageURL);
+      chrome.runtime.sendMessage({type: "ENSURE_FAVICON", url: pageURL, tabFavIconUrl: tab?.favIconUrl}).catch(() => {});
+    }
     $("entryCount").textContent = String(entries.length);
     $("entries").replaceChildren(...entries.map(renderEntry));
     $("noMatchView").classList.toggle("hidden", entries.length > 0);

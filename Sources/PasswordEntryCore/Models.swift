@@ -223,3 +223,39 @@ public struct MatchedEntry: Codable, Equatable, Sendable {
         faviconMimeType = entry.faviconMimeType
     }
 }
+
+/// Validates favicon bytes before they enter the vault. The extension already
+/// sniffs icons, but the desktop must not trust an arbitrary base64 payload from
+/// IPC: a stale/misconfigured client could otherwise store an HTML error page.
+public enum FaviconFormat {
+    public static let maxBytes = 256 * 1024
+
+    public static func mimeType(for data: Data) -> String? {
+        guard !data.isEmpty, data.count <= maxBytes else { return nil }
+        let bytes = [UInt8](data.prefix(32))
+        func matches(_ signature: [UInt8], offset: Int = 0) -> Bool {
+            guard bytes.count >= offset + signature.count else { return false }
+            return Array(bytes[offset..<(offset + signature.count)]) == signature
+        }
+        func ascii(_ range: Range<Int>) -> String? {
+            guard bytes.count >= range.upperBound else { return nil }
+            return String(bytes: bytes[range], encoding: .ascii)
+        }
+
+        if matches([0x00, 0x00, 0x01, 0x00]) { return "image/x-icon" }
+        if matches([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return "image/png" }
+        if matches([0xFF, 0xD8, 0xFF]) { return "image/jpeg" }
+        if ascii(0..<6) == "GIF87a" || ascii(0..<6) == "GIF89a" { return "image/gif" }
+        if ascii(0..<4) == "RIFF", ascii(8..<12) == "WEBP" { return "image/webp" }
+        if matches([0x42, 0x4D]) { return "image/bmp" }
+
+        guard var text = String(data: data.prefix(8192), encoding: .utf8)?.lowercased(),
+              let svgRange = text.range(of: "<svg") else { return nil }
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+        let prefix = String(text[..<svgRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Reject HTML pages that happen to embed an inline SVG.
+        guard !prefix.contains("<html"), !prefix.contains("<!doctype html"),
+              prefix.isEmpty || prefix.hasPrefix("<?xml") || prefix.hasPrefix("<!--") || prefix.hasPrefix("<!doctype svg") else { return nil }
+        return "image/svg+xml"
+    }
+}

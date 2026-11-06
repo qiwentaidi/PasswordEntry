@@ -34,6 +34,9 @@ private struct EncryptedVault: Codable {
 
 public final class VaultStore: @unchecked Sendable {
     private let fileURL: URL
+    /// Enables host-only matching for legacy/domain-only records.
+    /// Strict origin matching remains the default.
+    public var legacyHostMatching: Bool
     private let lock = NSLock()
     private var key: SymmetricKey?
     private var vault: Vault?
@@ -42,12 +45,14 @@ public final class VaultStore: @unchecked Sendable {
     private let deviceSecretOverride: Data?
     private let iterations: UInt32 = 600_000
 
-    public init(fileURL: URL? = nil, deviceSecretOverride: Data? = nil) {
+    public init(fileURL: URL? = nil, deviceSecretOverride: Data? = nil, legacyHostMatching: Bool = false) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("Password Entry", isDirectory: true)
         self.fileURL = fileURL ?? support.appendingPathComponent("vault.json")
         self.deviceSecretOverride = deviceSecretOverride
-        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+        self.legacyHostMatching = legacyHostMatching
+        let directory = self.fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
     }
 
     public var hasVault: Bool { FileManager.default.fileExists(atPath: fileURL.path) }
@@ -150,6 +155,20 @@ public final class VaultStore: @unchecked Sendable {
         try save()
     }
 
+    /// Attaches an icon to an existing entry. Used by the extension when a save
+    /// happened before the icon could be resolved, or to backfill old entries.
+    /// Returns false when the entry no longer exists.
+    @discardableResult
+    public func updateFavicon(entryID: UUID, data: Data, mimeType: String?) throws -> Bool {
+        var current = try requireVault()
+        guard let index = current.entries.firstIndex(where: { $0.id == entryID }) else { return false }
+        current.entries[index].faviconData = data
+        current.entries[index].faviconMimeType = mimeType
+        lock.withLock { vault = current }
+        try save()
+        return true
+    }
+
     public func deleteEntry(id: UUID) throws {
         var current = try requireVault()
         current.entries.removeAll { $0.id == id }
@@ -183,15 +202,19 @@ public final class VaultStore: @unchecked Sendable {
     }
 
     public func matches(urlString: String) throws -> [LoginEntry] {
-        let host = URL(string: urlString)?.host?.lowercased() ?? ""
         let origin = LoginEntry.normalizeOrigin(urlString)
-        guard !host.isEmpty, let origin else { return [] }
+        guard let origin else { return [] }
         let entries = try requireVault().entries
         let exactMatches = entries.filter { $0.origins.contains(origin) }
-        if !exactMatches.isEmpty { return exactMatches }
-        // Keep older/domain-only entries usable when the current page changes scheme or port
-        // (for example, a local app moving from https://host:443 to http://host:3000).
-        return entries.filter { $0.domains.contains(host) }
+        guard legacyHostMatching, let host = URL(string: urlString)?.host?.lowercased() else {
+            return exactMatches
+        }
+        // Opt-in compatibility for legacy/domain-only records. This intentionally does
+        // not participate in the default matching path because it ignores scheme/port.
+        return exactMatches + entries.filter { entry in
+            !exactMatches.contains(where: { $0.id == entry.id }) &&
+            entry.domains.contains(host)
+        }
     }
 
     private func requireVault() throws -> Vault {
