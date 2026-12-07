@@ -68,6 +68,7 @@ public final class VaultStore: @unchecked Sendable {
             let derived = deriveKey(password: password, deviceSecret: legacySecret, salt: salt)
             try activate(derived, record: record, salt: salt)
             let migratedOrigins = migrateOriginsIfNeeded()
+            let splitMergedEntries = splitMergedOriginEntriesIfNeeded()
             encryptionVersion = record.version
             if record.version <= 1 {
                 // Migrate legacy vaults away from the ordinary login-keychain device secret.
@@ -75,7 +76,7 @@ public final class VaultStore: @unchecked Sendable {
                 lock.withLock { key = migrated }
                 encryptionVersion = 2
                 try save()
-            } else if migratedOrigins {
+            } else if migratedOrigins || splitMergedEntries {
                 try save()
             }
         } else {
@@ -94,7 +95,9 @@ public final class VaultStore: @unchecked Sendable {
         guard data.count == 32 else { throw VaultError.invalidFile }
         try activate(SymmetricKey(data: data), record: record, salt: Data(base64Encoded: record.salt) ?? Data())
         encryptionVersion = record.version
-        if migrateOriginsIfNeeded() { try save() }
+        let migratedOrigins = migrateOriginsIfNeeded()
+        let splitMergedEntries = splitMergedOriginEntriesIfNeeded()
+        if migratedOrigins || splitMergedEntries { try save() }
     }
 
     public func enableBiometricUnlock() throws {
@@ -129,15 +132,20 @@ public final class VaultStore: @unchecked Sendable {
         let normalizedDomain = LoginEntry.normalizeDomain(domain) ?? domain.lowercased()
         let normalizedOrigin = origin.flatMap(LoginEntry.normalizeOrigin) ?? LoginEntry.normalizeOrigin(domain)
         var current = try requireVault()
+        // Only the same username on the same full origin (scheme + host + port) is an
+        // update. Matching by host alone merged every port of one IP into a single
+        // record, so saving 192.168.2.101:15001 overwrote the password of
+        // 192.168.2.101:3000. Records without any origin data predate origin-aware
+        // storage; they still fall back to the host until they are migrated.
         let exactIndex = current.entries.firstIndex(where: {
             guard $0.username == username else { return false }
             guard let normalizedOrigin else { return false }
             return $0.origins.contains(normalizedOrigin)
         })
-        let fallbackIndex = exactIndex == nil ? current.entries.firstIndex(where: {
-            $0.username == username && $0.domains.contains(normalizedDomain)
+        let legacyIndex = exactIndex == nil ? current.entries.firstIndex(where: {
+            $0.username == username && $0.origins.isEmpty && $0.domains.contains(normalizedDomain)
         }) : nil
-        if let index = exactIndex ?? fallbackIndex {
+        if let index = exactIndex ?? legacyIndex {
             var entry = current.entries[index]
             entry.name = name.isEmpty ? entry.name : name
             entry.password = password
@@ -231,6 +239,40 @@ public final class VaultStore: @unchecked Sendable {
                 changed = true
             }
             if changed { vault = current }
+            return changed
+        }
+    }
+
+    @discardableResult
+    private func splitMergedOriginEntriesIfNeeded() -> Bool {
+        lock.withLock {
+            guard var current = vault else { return false }
+            var rebuilt: [LoginEntry] = []
+            rebuilt.reserveCapacity(current.entries.count)
+            var changed = false
+            for entry in current.entries {
+                guard entry.origins.count > 1 else {
+                    rebuilt.append(entry)
+                    continue
+                }
+                // Older builds merged every port of a host into one entry. Keep the
+                // original record (shares reference its id) for the first origin and
+                // move each remaining origin to its own record. Credentials are
+                // copied because the old merge already overwrote one side.
+                let origins = entry.origins
+                var primary = entry
+                primary.origins = [origins[0]]
+                rebuilt.append(primary)
+                for origin in origins.dropFirst() {
+                    var copy = entry
+                    copy.id = UUID()
+                    copy.origins = [origin]
+                    copy.updatedAt = .now
+                    rebuilt.append(copy)
+                }
+                changed = true
+            }
+            if changed { current.entries = rebuilt; vault = current }
             return changed
         }
     }
