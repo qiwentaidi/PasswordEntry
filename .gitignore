@@ -11,3 +11,4 @@ share-api/node_modules/
 share-api/.wrangler/
 share-api/.dev.vars
 share-api/worker-configuration.d.ts
+.wrangler-home/

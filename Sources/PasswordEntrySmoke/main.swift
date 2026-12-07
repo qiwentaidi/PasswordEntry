@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import PasswordEntryCore
 
 let path = FileManager.default.temporaryDirectory.appendingPathComponent("password-entry-smoke-\(UUID().uuidString).json")
@@ -33,6 +34,17 @@ let shareMaterial = try ShareCrypto.prepare(entry: matched, includeTotp: false)
 precondition(shareMaterial.shareID.count >= 20)
 precondition(shareMaterial.envelope.algorithm == "A256GCM")
 precondition(!shareMaterial.envelope.iv.isEmpty && !shareMaterial.envelope.ciphertext.isEmpty)
+// The share page renders the decrypted payload, so the payload itself must carry
+// the canonical origin; otherwise `https://example.com:443` degrades to the host.
+let shareKey = try ShareCrypto.decodeBase64URL(shareMaterial.viewSecret)
+let shareIV = try ShareCrypto.decodeBase64URL(shareMaterial.envelope.iv)
+let shareSealedBytes = try ShareCrypto.decodeBase64URL(shareMaterial.envelope.ciphertext)
+let shareSealed = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: shareIV), ciphertext: shareSealedBytes.dropLast(16), tag: shareSealedBytes.suffix(16))
+let shareAAD = Data("password-entry-share:v1:\(shareMaterial.shareID)".utf8)
+let shareClear = try AES.GCM.open(shareSealed, using: SymmetricKey(data: shareKey), authenticating: shareAAD)
+let sharePayload = try JSONSerialization.jsonObject(with: shareClear) as? [String: Any]
+precondition(sharePayload?["origins"] as? [String] == matched.origins)
+precondition(sharePayload?["domains"] as? [String] == matched.domains)
 let localShare = ShareRecord(serverShareID: shareMaterial.shareID, entryID: matched.id, viewSecret: shareMaterial.viewSecret, revokeSecret: shareMaterial.revokeSecret, expiresAt: Date().addingTimeInterval(3600))
 try store.saveShare(localShare)
 let savedShares = try store.shares()

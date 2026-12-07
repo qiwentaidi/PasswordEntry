@@ -230,7 +230,10 @@
       const payload = JSON.parse(new TextDecoder().decode(clear));
       $('itemIcon').textContent = (payload.name || 'P').trim().slice(0, 1).toUpperCase();
       $('itemName').textContent = payload.name || '未命名登录项';
-      $('itemDomain').textContent = (payload.domains || []).join(' · ') || '未提供网站';
+      // Prefer canonical origins so scheme and port survive the round trip; fall back
+      // to the host-only list for shares created before origins were included.
+      const addresses = Array.isArray(payload.origins) && payload.origins.length ? payload.origins : (Array.isArray(payload.domains) ? payload.domains : []);
+      $('itemDomain').textContent = addresses.join(' · ') || '未提供网站';
       $('fields').append(field('用户名', payload.username), field('密码', payload.password, {secret: true}));
       if (payload.totp) $('fields').append(totpField(payload.totp));
       $('loading').hidden = true; $('content').hidden = false;

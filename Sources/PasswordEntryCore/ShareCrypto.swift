@@ -36,7 +36,12 @@ private struct SharedLoginPayload: Codable {
     let schemaVersion: Int
     let kind: String
     let name: String
+    /// Host-only addresses. Kept so share pages deployed before the origins field
+    /// existed still render something instead of failing to show a site.
     let domains: [String]
+    /// Canonical origins (scheme + host + port). The share page prefers these so a
+    /// non-default port such as `http://192.168.2.101:3000` is not dropped.
+    let origins: [String]
     let username: String
     let password: String
     let totp: TotpConfig?
@@ -52,6 +57,7 @@ public enum ShareCrypto {
             kind: "login",
             name: entry.name,
             domains: entry.domains,
+            origins: entry.origins,
             username: entry.username,
             password: entry.password,
             totp: includeTotp ? entry.totp : nil
