@@ -12,11 +12,27 @@ function visibleInputs(root = document) {
 function inputHint(input) {
   return `${input.name} ${input.id} ${input.autocomplete} ${input.placeholder}`;
 }
+// Security-code detection must stay narrow. Configuration screens use words such as
+// "token", "security", "auth" and "code" in ordinary API-key and quota fields (for
+// example "Max context tokens"), and treating any of those as an MFA step made the
+// fill prompt appear on settings pages. Only genuine one-time-code wording counts.
+const OTP_HINT = /(?:otp|otc|totp|2fa|mfa|authenticator|one[\s_-]?time[\s_-]?(?:password|passcode|code)|auth(?:enticator)?[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|sms[\s_-]?code|e-?mail[\s_-]?code|passcode|验证码|安全码|动态密码|动态码|一次性密码|一次性验证码|动态口令)/i;
 function isOtpInput(input) {
-  return input.type !== "password" && (input.autocomplete === "one-time-code" || /otp|totp|2fa|mfa|auth|verification|security|code|token|安全码|验证码|动态密码|一次性/i.test(inputHint(input)));
+  if (input.type === "password") return false;
+  if (input.autocomplete === "one-time-code") return true;
+  const hint = inputHint(input);
+  if (OTP_HINT.test(hint)) return true;
+  // A bare "code" input is only worth treating as one-time when it is a short
+  // numeric entry. The boundary check keeps camelCase configuration fields such as
+  // "postalCode" or "promoCode" out of this branch.
+  const short = Number(input.maxLength) > 0 && Number(input.maxLength) <= 8;
+  const numeric = input.inputMode === "numeric" || input.type === "tel" || input.type === "number";
+  const genericCode = /(?:^|[^a-z])code(?:[^a-z]|$)/i.test(hint) && !/(?:postal|zip|area|country|promo|coupon|voucher|discount|bar|qr|bank|swift|sort|exit|error)[\s_-]*code/i.test(hint);
+  return short && numeric && genericCode;
 }
+const USERNAME_HINT = /用户名|账号|帐号|账户|邮箱|手机号|手机|电话|user(?:name)?|login(?:name|id)?|e-?mail|account|phone|mobile/i;
 function isUsernameInput(input) {
-  return input.type !== "password" && !isOtpInput(input) && (input.type === "email" || input.autocomplete === "username" || input.autocomplete === "email" || input.autocomplete === "tel" || /user|email|login|account|phone|mobile|tel|手机号|手机|账号|账户|用户名|邮箱/i.test(inputHint(input)));
+  return input.type !== "password" && !isOtpInput(input) && (input.type === "email" || input.autocomplete === "username" || input.autocomplete === "email" || input.autocomplete === "tel" || USERNAME_HINT.test(inputHint(input)));
 }
 function findFields(root = document) {
   const inputs = visibleInputs(root);
@@ -27,19 +43,88 @@ function findFields(root = document) {
   // A security-code field is often the only text input on the MFA step; never treat it as a username.
   const textCandidates = (list) => list.filter((input) => !isOtpInput(input) && (input.type === "email" || input.type === "text"));
   const username = scopedInputs.find(isUsernameInput) || textCandidates(scopedInputs)[0] || inputs.find(isUsernameInput) || textCandidates(inputs)[0];
-  const otp = inputs.find(isOtpInput);
+  // Prefer a code field inside the same form/dialog as the password, but keep the
+  // page-wide fallback so a step that renders outside that form still works.
+  const otp = scopedInputs.find(isOtpInput) || inputs.find(isOtpInput);
   return {username, password, passwordCount: passwordInputs.length, otp};
 }
+// URL/title wording is only used to describe the page, never to pick credentials:
+// login entries are still matched by exact origin.
+const LOGIN_PATH = /(?:^|[\/._-])(?:login|log-?in|sign-?in|signin|sso|oauth2?|openid|saml|passport)(?:[\/._-]|$)/i;
+const LOGIN_HOST = /^(?:login|log-in|signin|sign-in|sso|passport|auth)\./i;
+const LOGIN_TITLE = /登录|登陆|sign\s*in|log\s*in|login|认证|授权/i;
+const CONFIG_PATH = /(?:^|[\/._-])(?:settings?|config(?:uration)?|preferences?|prefs|options?|admin(?:istration)?|manage(?:ment)?|system|profile|account|security|passwords?|change-password|reset-password)(?:[\/._-]|$)/i;
+const CONFIG_TITLE = /设置|配置|偏好|修改密码|更改密码|安全设置|账户设置|重置密码|系统管理|管理后台|settings?|configuration|preferences?|change\s*password|reset\s*password/i;
+const LOGIN_LABEL = /登录|登陆|立即登录|账号登录|sign\s*in|log\s*in|login|下一步|继续|next|continue|verify|验证/i;
+// On a settings-looking page only an unmistakable sign-in/step label outranks the
+// page context; "验证连接" (verify connection) must not turn a config card into a
+// login card.
+const STRICT_LOGIN_LABEL = /登录|登陆|sign\s*in|log\s*in|login|下一步|继续|next|continue/i;
+const LOGOUT_LABEL = /退出|注销|登出|log\s*out|sign\s*out/i;
+function decodedPath(value) {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+function loginContainer(fields) {
+  const primary = fields.password || fields.otp || fields.username;
+  if (!primary || typeof primary.closest !== "function") return null;
+  const explicit = primary.closest("form,[role=dialog],[aria-modal=true]");
+  if (explicit) return explicit;
+  // Plenty of single-page login cards are plain divs. Walk up a few levels to the
+  // box that owns both the account field and the password/code field, then inspect
+  // that box's buttons instead of every button on the page.
+  const secondary = fields.password ? fields.username : (fields.username || fields.otp);
+  let node = primary.parentElement;
+  for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+    if (secondary && secondary !== primary && typeof node.contains === "function" && node.contains(secondary)) return node;
+  }
+  // A single-field step (account-only, or a security code after the password) has
+  // no sibling to anchor on, so look for the nearest card that has the step button.
+  node = primary.parentElement;
+  for (let depth = 0; node && depth < 6; depth += 1, node = node.parentElement) {
+    if (node.tagName === "BODY" || node.tagName === "HTML") break;
+    if ([...node.querySelectorAll("button,input[type=submit],[role=button]")].some(isLoginControl)) return node;
+  }
+  return null;
+}
+function isLoginControl(element) {
+  if (!isVisibleElement(element)) return false;
+  const text = submitButtonText(element).replace(/\s+/g, " ").trim();
+  if (!text || text.length > 24 || LOGOUT_LABEL.test(text)) return false;
+  return LOGIN_LABEL.test(text);
+}
 function isLoginLikePage(fields) {
-  if (fields.otp) return true;
-  if (!fields.username && (!fields.password || fields.passwordCount !== 1)) return false;
-  const elements = [...document.querySelectorAll("form, input, button")].slice(0, 80);
-  const structuralHints = `${document.title} ${location.pathname} ${location.hash} ${elements.map((element) => `${element.getAttribute("name") || ""} ${element.getAttribute("id") || ""} ${element.getAttribute("placeholder") || ""} ${element.getAttribute("autocomplete") || ""} ${element.getAttribute("type") || ""}`).join(" ")}`;
-  const buttonText = elements.filter((element) => element.matches("button, input[type=submit], [role=button]")).map((element) => element.textContent || element.value || "").join(" ");
-  const loginMarker = /login|signin|sign-in|auth|用户名|登录|登陆/i.test(`${structuralHints} ${buttonText}`);
-  const blockedMarker = /settings|setting|profile|change-password|password-reset|账户设置|安全设置|修改密码|重置密码/i.test(structuralHints);
-  if (blockedMarker && !loginMarker) return false;
-  return loginMarker || /密码|password/i.test(structuralHints);
+  const hasPassword = Boolean(fields.password);
+  const hasUsername = Boolean(fields.username);
+  const hasOtp = Boolean(fields.otp);
+  if (!hasPassword && !hasUsername && !hasOtp) return false;
+
+  const container = loginContainer(fields);
+  const passwordCount = container && hasPassword ? visibleInputs(container).filter((input) => input.type === "password").length : fields.passwordCount;
+  // Several password fields in one card is a password-change form (or a settings
+  // page full of masked API keys), not a sign-in form.
+  if (hasPassword && passwordCount > 1) return false;
+
+  const pathHint = `${location.pathname}/${location.hash}`;
+  const title = document.title || "";
+  const loginPath = LOGIN_PATH.test(pathHint) || LOGIN_PATH.test(decodedPath(pathHint)) || LOGIN_HOST.test(location.hostname || "") || /登录|登陆|认证/i.test(decodedPath(location.pathname));
+  const loginTitle = LOGIN_TITLE.test(title);
+  const configContext = CONFIG_PATH.test(pathHint) || CONFIG_PATH.test(decodedPath(pathHint)) || /设置|配置|偏好|修改密码|安全设置|账户设置/i.test(decodedPath(location.pathname)) || CONFIG_TITLE.test(title);
+  const controlLabels = container ? [...container.querySelectorAll("button,input[type=submit],[role=button]")]
+    .filter(isVisibleElement)
+    .map((element) => submitButtonText(element).replace(/\s+/g, " ").trim())
+    .filter((text) => text && text.length <= 24 && !LOGOUT_LABEL.test(text)) : [];
+  const hasLoginControl = controlLabels.some((text) => LOGIN_LABEL.test(text));
+  const autofillHint = [fields.password, fields.username].some((input) => input && typeof input === "object" && /^(?:current-password|username|email)$/i.test(input.autocomplete || ""));
+
+  // A path that names the login flow, autofill metadata, or an unmistakable
+  // sign-in button outranks a settings-looking URL (for example /settings/login).
+  if (loginPath || autofillHint || controlLabels.some((text) => STRICT_LOGIN_LABEL.test(text))) return true;
+  if (configContext) return false;
+  if (hasLoginControl || loginTitle) return true;
+  if (hasOtp) return hasPassword || hasUsername;
+  // A username and a password inside a real form is a login form even when the page
+  // copy never says "login".
+  return Boolean(hasPassword && hasUsername && container && container.tagName === "FORM");
 }
 function setValue(input, value) {
   if (!input || typeof value !== "string") return false;
@@ -508,13 +593,13 @@ function loginCandidates(root = document) {
     const scoped = visibleInputs(scope);
     const username = scoped.find((input) => input !== password && isUsernameInput(input)) || fields.username;
     const controls = [...scope.querySelectorAll("button,input[type=submit],[role=button]")].filter(isSubmitControl);
-    return {scope, username, password, controls};
+    return {scope, username, password, passwordCount: scoped.filter((input) => input.type === "password").length, controls};
   });
 }
 function captureLoginCandidate(candidate) {
   const username = candidate.username?.value || "";
   const password = candidate.password?.value || "";
-  if (!username || !password || !isLoginLikePage({username, password, passwordCount: 1, otp: undefined})) return;
+  if (!username || !password || !isLoginLikePage({username: candidate.username, password: candidate.password, passwordCount: candidate.passwordCount, otp: undefined})) return;
   // Read values before the site's click handler can rerender or navigate away, and
   // hand them to the background before the page starts its post-login navigation.
   submitPendingSave(username, password).catch(() => {});

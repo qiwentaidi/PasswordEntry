@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hephaestus</title>
+</head>
+<!--
+  Reproduces the shape of a real settings screen (Hephaestus "AI 配置"):
+  a masked API-key input plus numeric "Token" limits. The field ids come from the
+  application's client bundle, so the login detector can be checked against markup
+  that used to trigger a false "fill login" prompt. The sidebar menu is present but
+  hidden, which is how a logged-in shell keeps "退出登录"/"修改密码" in the DOM.
+-->
+<body>
+  <aside>
+    <button type="button">仪表板</button>
+    <button type="button">系统设置</button>
+    <div role="menu" style="display:none">
+      <button type="button">修改密码</button>
+      <button type="button">退出登录</button>
+    </div>
+  </aside>
+  <main>
+    <h1>AI 配置</h1>
+    <p>配置多渠道 AI 服务、默认渠道和各功能使用的模型路由</p>
+    <section>
+      <h2>渠道详情</h2>
+      <div class="grid">
+        <div class="space-y-1.5">
+          <label for="ai-provider-name">渠道名称</label>
+          <input id="ai-provider-name" type="text" value="日卡">
+        </div>
+        <div class="space-y-1.5">
+          <label for="ai-provider-api">Base URL</label>
+          <input id="ai-provider-api" type="text" value="https://dsai.ffuf.cn/v1">
+        </div>
+        <div class="space-y-1.5">
+          <label for="ai-provider-key">API Key</label>
+          <input id="ai-provider-key" type="password" value="sk-demo-secret">
+          <button type="button" aria-label="显示密码">显示密码</button>
+        </div>
+        <div class="space-y-1.5">
+          <label for="ai-provider-max-total-tokens">最大上下文 Token 数</label>
+          <input id="ai-provider-max-total-tokens" type="number" placeholder="120000" value="120000">
+        </div>
+        <div class="space-y-1.5">
+          <label for="ai-provider-max-output-tokens">最大输出 Token 数</label>
+          <input id="ai-provider-max-output-tokens" type="number" placeholder="16384" value="16384">
+        </div>
+        <div class="space-y-1.5">
+          <label for="ai-provider-rate">工作台请求频率</label>
+          <input id="ai-provider-rate" type="number" value="0">
+        </div>
+      </div>
+      <button type="button">保存配置</button>
+      <button type="button">测试可用性</button>
+    </section>
+  </main>
+</body>
+</html>
