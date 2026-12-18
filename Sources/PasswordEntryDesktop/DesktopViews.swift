@@ -293,6 +293,7 @@ struct EntryDetail: View {
     @State private var showPassword = false
     @State private var showShare = false
     @State private var copiedField = ""
+    @State private var isAuthorizingTotp = false
 
     private func copy(_ value: String, field: String) {
         let success = copySensitiveValue(value)
@@ -341,14 +342,24 @@ struct EntryDetail: View {
                         }
                         Spacer()
                         Button(copiedField == "totp" ? "已复制" : (copiedField == "totp-error" ? "复制失败" : "读取并复制")) {
-                            do {
-                                try LocalAuth.authenticate(reason: "允许读取并复制验证码")
-                                code = try TOTP.generate(totp, date: clock)
-                                codeCounter = Int(clock.timeIntervalSince1970 / Double(max(totp.period, 1)))
-                                copy(code, field: "totp")
-                            } catch { model.errorMessage = error.localizedDescription }
+                            Task {
+                                isAuthorizingTotp = true
+                                defer { isAuthorizingTotp = false }
+                                do {
+                                    try await LocalAuth.authenticateAsync(reason: "允许读取并复制验证码")
+                                    // Generate from the time the user actually approved, not from the
+                                    // last countdown tick (which is stale after a slow authentication).
+                                    let now = Date()
+                                    let nextCode = try TOTP.generate(totp, date: now)
+                                    clock = now
+                                    code = nextCode
+                                    codeCounter = Int(now.timeIntervalSince1970 / Double(max(totp.period, 1)))
+                                    copy(nextCode, field: "totp")
+                                } catch { model.errorMessage = error.localizedDescription }
+                            }
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(isAuthorizingTotp)
                         .overlay(alignment: .trailing) { if copiedField == "totp" { Image(systemName: "checkmark").padding(.trailing, 12).foregroundStyle(.white) } }
                     }
                 }
@@ -390,9 +401,10 @@ struct EntryDetail: View {
         .formStyle(.grouped)
         .padding()
         .sheet(isPresented: $showShare) { ShareSheet(entry: entry, model: model) }
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { value in
-            clock = value
-            if let totp = entry.totp, let codeCounter, Int(value.timeIntervalSince1970 / Double(max(totp.period, 1))) != codeCounter { code = ""; self.codeCounter = nil }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            let now = Date()
+            clock = now
+            if let totp = entry.totp, let codeCounter, Int(now.timeIntervalSince1970 / Double(max(totp.period, 1))) != codeCounter { code = ""; self.codeCounter = nil }
         }
     }
 }
